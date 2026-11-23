@@ -2,12 +2,13 @@ package s3
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/credentials/ec2rolecreds"
-	"github.com/aws/aws-sdk-go/aws/ec2metadata"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/aws/aws-sdk-go/service/s3/s3manager"
@@ -16,11 +17,10 @@ import (
 
 var _ storage.Storage = &S3{}
 
-type S3 struct{
-	credentials *Credentials
-	sess *session.Session
-	client *s3.S3
-	uploader *s3manager.Uploader
+type S3 struct {
+	sess       *session.Session
+	client     *s3.S3
+	uploader   *s3manager.Uploader
 	downloader *s3manager.Downloader
 }
 
@@ -33,42 +33,51 @@ type Credentials struct {
 	SecretKey        string `json:"secret_key"`
 }
 
-func NewSession(s3Credentials *Credentials) (*S3, error){
-	var staticCredentials credentials.StaticProvider
-	if s3Credentials.AccessKey != "" && s3Credentials.SecretKey != "" {
-		staticCredentials = credentials.StaticProvider{
-			Value: credentials.Value{
-				AccessKeyID:     s3Credentials.AccessKey,
-				SecretAccessKey: s3Credentials.SecretKey,
-			},
-		}
+// Validate performs structural checks on the configuration. It does not
+// verify that the credentials are accepted by the S3 endpoint.
+func (c *Credentials) Validate() error {
+	if c.AccessKey == "" || c.SecretKey == "" {
+		return errors.New("s3: access_key and secret_key are both required in the credentials file")
 	}
-	credentialChain := credentials.NewChainCredentials(
-		[]credentials.Provider{
-			&staticCredentials,
-			&credentials.EnvProvider{},
-			&ec2rolecreds.EC2RoleProvider{
-				Client: ec2metadata.New(session.New()),
-			},
-		})
-	sess, err := session.NewSession(&aws.Config{
-		Credentials:      credentialChain,
-		Endpoint:         aws.String(s3Credentials.Endpoint),
-		DisableSSL:       aws.Bool(s3Credentials.Insecure),
-		S3ForcePathStyle: aws.Bool(s3Credentials.S3ForcePathStyle),
-		Region:           aws.String(s3Credentials.Region),
-	})
-	if err != nil {
-		fmt.Printf("error creating S3 Session: %v", err)
+	if c.Region == "" {
+		return errors.New("s3: region is required")
+	}
+	if c.Endpoint == "" {
+		return errors.New("s3: endpoint is required")
+	}
+	if u, err := url.Parse(c.Endpoint); err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("s3: invalid endpoint %q, expected a URL like https://s3.us-south.cloud-object-storage.appdomain.cloud", c.Endpoint)
+	}
+	return nil
+}
+
+func NewSession(cfg *Credentials) (*S3, error) {
+	if cfg == nil {
+		return nil, errors.New("s3: configuration credentials cannot be nil")
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
 	}
 
-	return &S3 {
-		s3Credentials,
-		sess,
-		s3.New(sess),
-		s3manager.NewUploader(sess),
-		s3manager.NewDownloader(sess),
-	},  nil
+	awsCfg := &aws.Config{
+		Credentials:      credentials.NewStaticCredentials(cfg.AccessKey, cfg.SecretKey, ""),
+		DisableSSL:       aws.Bool(cfg.Insecure),
+		Endpoint:         aws.String(cfg.Endpoint),
+		Region:           aws.String(cfg.Region),
+		S3ForcePathStyle: aws.Bool(cfg.S3ForcePathStyle),
+	}
+
+	sess, err := session.NewSession(awsCfg)
+	if err != nil {
+		return nil, fmt.Errorf("s3: failed to create session: %w", err)
+	}
+
+	return &S3{
+		sess:       sess,
+		client:     s3.New(sess),
+		uploader:   s3manager.NewUploader(sess),
+		downloader: s3manager.NewDownloader(sess),
+	}, nil
 }
 
 func (s *S3) Download(bucket, object string) ([]byte, error) {
