@@ -113,9 +113,19 @@ func createPR(prSubject, prDescription, prBranch, commitBranch *string) (err err
 	}
 
 	fmt.Printf("PR created: %s\n", pr.GetHTMLURL())
-	_, _, err = client.PullRequests.Merge(ctx, owner, repo, *pr.Number, "Merged!", &github.PullRequestOptions{})
-	if err != nil {
-		return err
+	var mergeErr error
+	for attempt := range 5 {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * time.Second)
+		}
+		_, _, mergeErr = client.PullRequests.Merge(ctx, owner, repo, *pr.Number, "Merged!", &github.PullRequestOptions{})
+		if mergeErr == nil {
+			break
+		}
+		klog.Warningf("Failed to merge PR %d (attempt %d/5): %v", *pr.Number, attempt+1, mergeErr)
+	}
+	if mergeErr != nil {
+		return fmt.Errorf("failed to merge PR %d: %w", *pr.Number, mergeErr)
 	}
 
 	_, err = client.Git.DeleteRef(ctx, owner, repo, fmt.Sprintf("refs/heads/%s", *commitBranch))
