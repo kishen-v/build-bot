@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"strconv"
@@ -125,8 +126,12 @@ func createPR(prSubject, prDescription, prBranch, commitBranch *string) (err err
 
 func setArtifactHeaders(w http.ResponseWriter, name, contentType string, length int64) {
 	w.Header().Set("Content-Disposition", "attachment; filename="+name)
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	if length > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	}
 }
 
 func handleGetBuild(w http.ResponseWriter, req *http.Request) error {
@@ -138,55 +143,53 @@ func handleGetBuild(w http.ResponseWriter, req *http.Request) error {
 		return fmt.Errorf("project or commit param is missing")
 	}
 
-	if commit != "" {
-		content, err := sess.Download(myBucket, fmt.Sprintf("%s/%s/build.yaml", project, commit))
+	content, err := sess.Download(myBucket, fmt.Sprintf("%s/%s/build.yaml", project, commit))
+	if err != nil {
+		return fmt.Errorf("failed to get %s/%s/build.yaml from the bucket", project, commit)
+	}
+	var build Build
+	err = json.Unmarshal(content, &build)
+	if err != nil {
+		return fmt.Errorf("failed to unmarshal the build.yaml content to Build structure")
+	}
+	if len(build.Artifacts) == 0 {
+		return fmt.Errorf("no artifacts listed in %s/%s/build.yaml", project, commit)
+	}
+	artifact := build.Artifacts[0]
+	artifactPath := fmt.Sprintf("%s/%s/%s", project, commit, artifact)
+
+	// HEAD only needs the object metadata, so don't fetch the body.
+	if req.Method == http.MethodHead {
+		info, err := sess.Head(myBucket, artifactPath)
 		if err != nil {
-			return fmt.Errorf("failed to get %s/%s/build.yaml from the bucket", project, commit)
+			return fmt.Errorf("failed to head %s from the bucket: %w", artifactPath, err)
 		}
-		var build Build
-		err = json.Unmarshal(content, &build)
-		if err != nil {
-			return fmt.Errorf("failed to unmarshal the build.yaml content to Build structure")
-		}
+		setArtifactHeaders(w, artifact, info.ContentType, info.ContentLength)
+		return nil
+	}
 
-		if len(build.Artifacts) == 0 {
-			return fmt.Errorf("no artifacts found in %s/%s/build.yaml", project, commit)
-		}
-		artifact := build.Artifacts[0]
-		artifactPath := fmt.Sprintf("%s/%s/%s", project, commit, artifact)
+	stream, info, err := sess.Get(myBucket, artifactPath)
+	if err != nil {
+		return fmt.Errorf("failed to get %s from the bucket: %w", artifactPath, err)
+	}
+	defer stream.Close()
 
-		if req.Method == http.MethodHead {
-			info, err := sess.Head(myBucket, artifactPath)
-			if err != nil {
-				return fmt.Errorf("failed to get %s from the bucket", artifactPath)
-			}
+	setArtifactHeaders(w, artifact, info.ContentType, info.ContentLength)
 
-			setArtifactHeaders(w, artifact, info.ContentType, info.ContentLength)
-			return nil
-		}
-
-		content, err = sess.Download(myBucket, artifactPath)
-		if err != nil {
-			return fmt.Errorf("failed to get %s from the bucket", artifactPath)
-		}
-
-		setArtifactHeaders(w, artifact, http.DetectContentType(content), int64(len(content)))
-		io.Copy(w, bytes.NewReader(content))
+	// Headers are already sent at this point, so a mid-stream failure can only
+	// be logged; the client will see a truncated body.
+	if _, err := io.Copy(w, stream); err != nil {
+		klog.Errorf("failed to stream %s to the client: %v", artifactPath, err)
 	}
 	return nil
 }
 
-func getFromFile(keyname string, req *http.Request) ([]byte, string, error) {
-	var buf bytes.Buffer
-	// in your case formFile would be fileupload
+func getFromFile(keyname string, req *http.Request) (multipart.File, string, error) {
 	formFile, header, err := req.FormFile(keyname)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to get the %s from formFile", keyname)
+		return nil, "", fmt.Errorf("failed to get %s from formFile: %w", keyname, err)
 	}
-	defer formFile.Close()
-	io.Copy(&buf, formFile)
-	defer buf.Reset()
-	return buf.Bytes(), header.Filename, nil
+	return formFile, header.Filename, nil
 }
 
 func handlePostBuild(req *http.Request) error {
@@ -196,6 +199,7 @@ func handlePostBuild(req *http.Request) error {
 		klog.Errorf("failed to ParseMultipartForm")
 		return fmt.Errorf("failed to ParseMultipartForm")
 	}
+	defer req.MultipartForm.RemoveAll()
 	for key, _ := range req.Form {
 		klog.Infof("%s = %s\n", key, req.Form.Get(key))
 	}
@@ -208,18 +212,21 @@ func handlePostBuild(req *http.Request) error {
 
 	var files []string
 	for fl := range req.MultipartForm.File {
-		content, filename, err := getFromFile(fl, req)
+		file, filename, err := getFromFile(fl, req)
 		if err != nil {
 			return fmt.Errorf("failed to get the file content: %v", err)
 		}
 		klog.Infof("file found in the request: %s and the actual filename is %s", fl, filename)
 		files = append(files, filename)
 		if dryrun != "" {
+			file.Close()
 			continue
 		}
-		err = sess.Upload(myBucket, fmt.Sprintf("%s/%s/%s", req.Form.Get("project"), req.Form.Get("commit"), filename), content)
+		err = sess.Upload(myBucket, fmt.Sprintf("%s/%s/%s", req.Form.Get("project"), req.Form.Get("commit"), filename), file)
+		file.Close()
 		if err != nil {
-			return fmt.Errorf("failed to upload the file: %s to S3 object store", fl)
+			klog.Errorf("failed to upload the file %s to S3: %v", fl, err)
+			return fmt.Errorf("failed to upload the file: %s to S3 object store: %w", fl, err)
 		}
 	}
 	b := Build{
@@ -238,18 +245,19 @@ func handlePostBuild(req *http.Request) error {
 	}
 	defer os.Remove(tmpfs.Name())
 
-	bytes, err := json.MarshalIndent(b, "", "  ")
+	buildBytes, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal build struct: %v", err)
 	}
 
 	// Uploading the build.yaml to the bucket
-	err = sess.Upload(myBucket, fmt.Sprintf("%s/%s/%s", req.Form.Get("project"), req.Form.Get("commit"), "build.yaml"), bytes)
+	err = sess.Upload(myBucket, fmt.Sprintf("%s/%s/%s", req.Form.Get("project"), req.Form.Get("commit"), "build.yaml"), bytes.NewReader(buildBytes))
 	if err != nil {
-		return fmt.Errorf("failed to upload the content to S3 object store")
+		klog.Errorf("failed to upload build.yaml to S3: %v", err)
+		return fmt.Errorf("failed to upload the content to S3 object store: %w", err)
 	}
 
-	_, err = tmpfs.Write(bytes)
+	_, err = tmpfs.Write(buildBytes)
 	if err != nil {
 		return fmt.Errorf("failed to write build content to formFile: %v", err)
 	}
