@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -46,6 +47,14 @@ func health(w http.ResponseWriter, req *http.Request) {
 }
 
 func main() {
+	flag.Parse()
+	if err := backingStoreInit(); err != nil {
+		klog.Fatalf("failed to backingStoreInit: %v", err)
+	}
+	if err := gitInit(); err != nil {
+		klog.Fatalf("failed to gitInit: %v", err)
+	}
+
 	klog.Info("Start: build-bot")
 	r := mux.NewRouter()
 	r.PathPrefix("/debug/pprof/").Handler(http.DefaultServeMux)

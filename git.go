@@ -95,10 +95,9 @@ func pushCommit(ref *github.Reference, tree *github.Tree, commitMessage *string)
 	return err
 }
 
-const (
-	mergeAttempts = 6
-	mergeInterval = 5 * time.Second
-)
+const mergeAttempts = 6
+
+var mergeInterval = 5 * time.Second
 
 // mergePR merges the PR, retrying because GitHub computes mergeability
 // asynchronously and it changes while other PRs are being merged into the base.

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/ppc64le-cloud/build-bot/pkg/storage"
 	"github.com/ppc64le-cloud/build-bot/pkg/storage/s3"
 	"os"
 )
@@ -12,7 +13,7 @@ const (
 )
 
 var (
-	sess *s3.S3
+	sess storage.Storage
 )
 
 func backingStoreInit() error {
