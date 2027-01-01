@@ -95,6 +95,36 @@ func pushCommit(ref *github.Reference, tree *github.Tree, commitMessage *string)
 	return err
 }
 
+const (
+	mergeAttempts = 6
+	mergeInterval = 5 * time.Second
+)
+
+// mergePR merges the PR, retrying because GitHub computes mergeability
+// asynchronously and it changes while other PRs are being merged into the base.
+func mergePR(number int) (err error) {
+	for i := 0; i < mergeAttempts; i++ {
+		if i > 0 {
+			time.Sleep(mergeInterval)
+		}
+		var res *github.PullRequestMergeResult
+		res, _, err = client.PullRequests.Merge(ctx, owner, repo, number, "Merged!", &github.PullRequestOptions{})
+		if err == nil && res.GetMerged() {
+			return nil
+		}
+		if err == nil {
+			err = fmt.Errorf("PR #%d not merged: %s", number, res.GetMessage())
+		}
+		klog.Warningf("merge attempt %d/%d for PR #%d failed: %v", i+1, mergeAttempts, number, err)
+	}
+	return err
+}
+
+func deleteBranch(branch string) error {
+	_, err := client.Git.DeleteRef(ctx, owner, repo, "refs/heads/"+branch)
+	return err
+}
+
 func createPR(prSubject, prDescription, prBranch, commitBranch *string) (err error) {
 
 	newPR := &github.NewPullRequest{
@@ -107,20 +137,25 @@ func createPR(prSubject, prDescription, prBranch, commitBranch *string) (err err
 
 	pr, _, err := client.PullRequests.Create(ctx, owner, repo, newPR)
 	if err != nil {
+		if delErr := deleteBranch(*commitBranch); delErr != nil {
+			klog.Errorf("failed to delete branch %s: %v", *commitBranch, delErr)
+		}
 		return err
 	}
 
 	fmt.Printf("PR created: %s\n", pr.GetHTMLURL())
-	_, _, err = client.PullRequests.Merge(ctx, owner, repo, *pr.Number, "Merged!", &github.PullRequestOptions{})
-	if err != nil {
+	if err = mergePR(pr.GetNumber()); err != nil {
+		// Don't leave a stale open PR and branch behind.
+		if _, _, closeErr := client.PullRequests.Edit(ctx, owner, repo, pr.GetNumber(), &github.PullRequest{State: github.String("closed")}); closeErr != nil {
+			klog.Errorf("failed to close PR #%d: %v", pr.GetNumber(), closeErr)
+		}
+		if delErr := deleteBranch(*commitBranch); delErr != nil {
+			klog.Errorf("failed to delete branch %s: %v", *commitBranch, delErr)
+		}
 		return err
 	}
 
-	_, err = client.Git.DeleteRef(ctx, owner, repo, fmt.Sprintf("refs/heads/%s", *commitBranch))
-	if err != nil {
-		return err
-	}
-	return nil
+	return deleteBranch(*commitBranch)
 }
 
 func setArtifactHeaders(w http.ResponseWriter, name, contentType string, length int64) {
@@ -260,7 +295,8 @@ func handlePostBuild(req *http.Request) error {
 
 	file := fmt.Sprintf("%s:%s/build.yaml", tmpfs.Name(), b.Project)
 	commitMessage := fmt.Sprintf("%s commit %s", b.Project, b.Commit)
-	commitBranch := strconv.FormatInt(time.Now().Unix(), 10)
+	// nanosecond resolution so concurrent builds never share a branch
+	commitBranch := strconv.FormatInt(time.Now().UnixNano(), 10)
 	baseBranch := "master"
 	prSubject := fmt.Sprintf("Update %s build", b.Project)
 	prDescription := "This is an automated PR via build-bot"
